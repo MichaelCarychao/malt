@@ -2804,6 +2804,86 @@
     }
   }
 
+  // ─── malt:// deep links (0.7.0) ──────────────────────────────────
+  // malt://open?vault=<name>&vault_path=<folder>&note=<file>, from VRPO 9's
+  // studio dashboard (one vault per story world). The backend validates every
+  // link (deeplink.rs); this side only asks before registering a new vault,
+  // then reuses the normal switch/add flows so pending edits are flushed.
+  type DeepLinkResolved = {
+    name: string;
+    path: string;
+    vault_index: number | null;
+    note_path: string | null;
+    note: string | null;
+  };
+  let deepLinkBusy = false;
+  const deepLinkQueue: string[] = [];
+  let unlistenDeepLink: UnlistenFn | null = null;
+
+  async function drainDeepLinks() {
+    if (deepLinkBusy) return;
+    deepLinkBusy = true;
+    try {
+      while (deepLinkQueue.length) await handleDeepLink(deepLinkQueue.shift()!);
+    } finally {
+      deepLinkBusy = false;
+    }
+  }
+
+  async function handleDeepLink(url: string) {
+    const { message, ask } = await import("@tauri-apps/plugin-dialog");
+    let r: DeepLinkResolved;
+    try {
+      r = await invoke<DeepLinkResolved>("deep_link_resolve", { url });
+    } catch (e) {
+      await message(String(e), { title: "malt", kind: "warning" });
+      return;
+    }
+    await refreshVaults();
+    if (r.vault_index === null) {
+      const yes = await ask(`Add the studio vault "${r.name}"?\n\n${r.path}`, {
+        title: "Open in malt",
+        okLabel: "Add vault",
+        cancelLabel: "Cancel",
+      });
+      if (!yes) return;
+      vaultSwitching = true;
+      try {
+        // Same order as confirmAddVault: flush, clear, register, switch.
+        if ((await flushAllEditors()) > 0) {
+          await message("Couldn't save pending edits, so the vault was not opened.", { title: "malt", kind: "warning" });
+          return;
+        }
+        selectedPath = null;
+        secondaryPath = null;
+        primaryHistory = { stack: [], idx: -1 };
+        secondaryHistory = { stack: [], idx: -1 };
+        rawResults = [];
+        allNotes = [];
+        closeSecondary();
+        unlockedPasswords = new Map();
+        vaultsState = await invoke<VaultsState>("deep_link_add_vault", { url });
+        vaultsState = await invoke<VaultsState>("switch_vault", { index: vaultsState.active_index });
+        vaultGen++;
+        await Promise.all([refreshAllNotes(), performSearch(query)]);
+      } catch (e) {
+        await message(String(e), { title: "malt", kind: "warning" });
+        return;
+      } finally {
+        vaultSwitching = false;
+      }
+    } else if (r.vault_index !== vaultsState.active_index) {
+      await switchVault(r.vault_index);
+      if (vaultsState.active_index !== r.vault_index) return; // the switch was aborted
+    }
+    if (r.note_path) {
+      await tick();
+      openNote(r.note_path);
+    } else if (r.note) {
+      await message(`"${r.note}" isn't in this vault (yet).`, { title: "malt", kind: "info" });
+    }
+  }
+
   async function renameVaultAt(index: number, name: string) {
     try {
       vaultsState = await invoke<VaultsState>("rename_vault", { index, name });
@@ -2914,6 +2994,13 @@
       await refreshVaults();
       await Promise.all([refreshAllNotes(), performSearch(query), refreshTagMeta(), refreshPinned()]);
     });
+    // malt:// links: those that arrive while running, then any that launched malt.
+    unlistenDeepLink = await listen<string[]>("deep_link", async () => {
+      deepLinkQueue.push(...(await invoke<string[]>("deep_link_take_pending")));
+      await drainDeepLinks();
+    });
+    deepLinkQueue.push(...(await invoke<string[]>("deep_link_take_pending")));
+    void drainDeepLinks();
     window.addEventListener("keydown", handleGlobalKey, true);
     window.addEventListener("blur", handleWindowBlur);
     window.addEventListener("malt:open-ai-guide", handleOpenAiGuide);
@@ -2981,6 +3068,7 @@
     unlisten?.();
     unlistenEmbedStatus?.();
     unlistenVaultChanged?.();
+    unlistenDeepLink?.();
     window.removeEventListener("keydown", handleGlobalKey, true);
     window.removeEventListener("keydown", handleTipsKey);
     window.removeEventListener("blur", handleWindowBlur);

@@ -1,6 +1,6 @@
 [package]
 name = "malt"
-version = "0.6.0"
+version = "0.7.0"
 description = "A cross-platform AI-augmented nvalt successor"
 authors = ["Michael Carychao"]
 edition = "2021"
@@ -38,6 +38,14 @@ pulldown-cmark = "0.13.4"
 epub-builder = "0.8.3"
 tauri-plugin-updater = "2.10.1"
 tauri-plugin-process = "2.3.1"
+# 0.7.0: malt://open deep links (deeplink.rs). url parses them.
+tauri-plugin-deep-link = "2"
+url = "2"
+
+[target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
+# A link that arrives while malt runs goes to the running instance, never a second copy.
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+
 
 # Per-note encryption: AES-256-GCM authenticated encryption + Argon2id
 # password KDF. base64 for the single-line ciphertext envelope. rand for
@@ -48,3 +56,5 @@ argon2 = "0.5"
 base64 = "0.22"
 rand = "0.8"
 
+[dev-dependencies]
+tempfile = "3"

@@ -1,6 +1,7 @@
 mod ai;
 mod backlinks;
 mod config;
+mod deeplink;
 mod embeddings;
 mod encryption;
 mod export;
@@ -1284,6 +1285,48 @@ fn reveal_note(app: tauri::AppHandle, path: String) -> Result<(), String> {
 
 // ── Vaults ────────────────────────────────────────────────────────
 
+// ── malt:// deep links (0.7.0, deeplink.rs) ──
+// The frontend only ever passes the raw URL back; every check re-runs here.
+
+#[tauri::command]
+fn deep_link_resolve(url: String) -> Result<deeplink::Resolved, String> {
+    deeplink::resolve_url(&url)
+}
+
+/// Register the link's vault (after the user confirmed in the UI). The folder
+/// must already exist inside the allowed root; an already-registered folder
+/// is not added twice. Returns the registry with that vault active.
+#[tauri::command]
+fn deep_link_add_vault(url: String) -> Result<vaults::VaultsState, String> {
+    let r = deeplink::resolve_url(&url)?;
+    if let Some(i) = r.vault_index {
+        return vaults::switch(i);
+    }
+    vaults::add(r.name, r.path)
+}
+
+/// Links that arrived before the window was listening (one that launched malt).
+#[tauri::command]
+fn deep_link_take_pending(state: tauri::State<'_, deeplink::Pending>) -> Vec<String> {
+    std::mem::take(&mut *state.0.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn deliver_deep_links(app: &tauri::AppHandle, urls: Vec<String>) {
+    let urls: Vec<String> = urls.into_iter().filter(|u| u.starts_with("malt:")).collect();
+    if urls.is_empty() {
+        return;
+    }
+    if let Some(p) = app.try_state::<deeplink::Pending>() {
+        p.0.lock().unwrap_or_else(|e| e.into_inner()).extend(urls.iter().cloned());
+    }
+    let _ = tauri::Emitter::emit(app, "deep_link", &urls);
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
 #[tauri::command]
 fn list_vaults() -> vaults::VaultsState {
     vaults::load()
@@ -1726,12 +1769,40 @@ async fn tag_cooccurrence(tag: String) -> Result<Vec<TagCount>, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Must be the first plugin: a second launch (a malt:// link while malt
+    // runs, on Windows and Linux) is handed to this instance, and with the
+    // deep-link feature the URL reaches on_open_url below.
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    }));
+    builder
+        .plugin(tauri_plugin_deep_link::init())
+        .manage(deeplink::Pending::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                // Windows and Linux register the scheme at runtime; macOS
+                // gets it from Info.plist at bundle time.
+                #[cfg(any(windows, target_os = "linux"))]
+                let _ = app.deep_link().register_all();
+                let handle = app.handle().clone();
+                app.deep_link().on_open_url(move |event| {
+                    deliver_deep_links(&handle, event.urls().iter().map(|u| u.to_string()).collect());
+                });
+                if let Ok(Some(urls)) = app.deep_link().get_current() {
+                    deliver_deep_links(app.handle(), urls.iter().map(|u| u.to_string()).collect());
+                }
+            }
             seed_welcome_notes_if_first_run();
             // Reclaim staging files leaked by a hard crash mid-save.
             notes::sweep_tmp_files(&notes::notes_dir());
@@ -1762,6 +1833,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            deep_link_resolve,
+            deep_link_add_vault,
+            deep_link_take_pending,
             list_notes,
             get_notes_dir,
             search_notes,

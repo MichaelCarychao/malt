@@ -4,6 +4,26 @@ All notable changes to malt are documented here. Versioning follows
 [semantic versioning](https://semver.org/) with pre-1.0 conventions: minor
 bumps for meaningful feature batches, patch bumps for fixes.
 
+## 0.7.0 (unreleased, branch malt-deep-link)
+
+Open a vault, or one note in it, from a link.
+
+### New
+
+- **`malt://open` links.** `malt://open?vault=<name>&vault_path=<folder>&note=<file>`
+  switches to that vault and opens the note. A folder that isn't a vault yet is
+  added after you confirm. Built for VRPO 9's studio vaults (one per story
+  world, under `~/Dropbox/malt-studio/`), whose dashboard has "Open in Malt".
+- A link that arrives while malt is running goes to the running window
+  (single instance); a link that launches malt is handled once it's up.
+
+### Safety
+
+- Links are checked in Rust: only `malt://open`, only folders that already
+  exist strictly inside `~/Dropbox/malt-studio/` (never created, never any
+  other folder), vaults matched by path rather than name, and notes only as
+  plain `.md` file names that resolve to a file directly inside the vault.
+
 ## 0.6.0 — 2026-09-22
 
 Models that stay current, a front door for the method, and a README
