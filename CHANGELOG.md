@@ -4,7 +4,7 @@ All notable changes to malt are documented here. Versioning follows
 [semantic versioning](https://semver.org/) with pre-1.0 conventions: minor
 bumps for meaningful feature batches, patch bumps for fixes.
 
-## 0.7.0 (unreleased, branch malt-deep-link)
+## 0.7.0 (unreleased)
 
 Open a vault, or one note in it, from a link.
 
