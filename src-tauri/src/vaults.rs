@@ -187,10 +187,32 @@ pub fn active_name() -> String {
     }
 }
 
+/// Index of the vault already registered at `path`, if any. A folder is
+/// one vault: two entries on the same folder share an index, an
+/// embeddings DB and every note, and the UI used to key its vault lists
+/// by path, so a repeat blanked them. Compares the resolved folders when
+/// both exist, so a symlinked alias (~/Dropbox/x and
+/// ~/Library/CloudStorage/Dropbox/x) counts as the same folder; an entry
+/// whose folder is gone is matched on the literal string only.
+fn position_of_path(vaults: &[Vault], path: &str) -> Option<usize> {
+    let real = std::fs::canonicalize(path).ok();
+    vaults.iter().position(|v| {
+        v.path == path
+            || match (&real, std::fs::canonicalize(&v.path).ok()) {
+                (Some(a), Some(b)) => *a == b,
+                _ => false,
+            }
+    })
+}
+
+fn already_a_vault(v: &Vault) -> String {
+    format!("that folder is already the vault \"{}\"", v.name)
+}
+
 /// Add a new vault. Returns the new VaultsState (with active_index
 /// updated to point at the new vault, since users almost always want
 /// to jump into a vault they just added). Errors if `path` doesn't
-/// exist or isn't readable.
+/// exist or isn't readable, or is already registered as a vault.
 pub fn add(name: String, path: String) -> Result<VaultsState, String> {
     let p = PathBuf::from(&path);
     if !p.exists() {
@@ -202,6 +224,9 @@ pub fn add(name: String, path: String) -> Result<VaultsState, String> {
         return Err(format!("not a directory: {path}"));
     }
     let mut state = load_for_update()?;
+    if let Some(i) = position_of_path(&state.vaults, &path) {
+        return Err(already_a_vault(&state.vaults[i]));
+    }
     state.vaults.push(Vault {
         name: if name.trim().is_empty() {
             p.file_name()
@@ -246,6 +271,17 @@ pub fn set_active_path(path: Option<String>) -> Result<VaultsState, String> {
     }
     let mut state = load_for_update()?;
     let idx = state.active_index.min(state.vaults.len().saturating_sub(1));
+    // Repointing onto ANOTHER vault's folder would register it twice.
+    // (Re-picking the active vault's own folder stays a harmless no-op.)
+    let own_folder = state
+        .vaults
+        .get(idx)
+        .is_some_and(|v| position_of_path(std::slice::from_ref(v), &target).is_some());
+    if !own_folder {
+        if let Some(i) = position_of_path(&state.vaults, &target) {
+            return Err(already_a_vault(&state.vaults[i]));
+        }
+    }
     if let Some(v) = state.vaults.get_mut(idx) {
         v.path = target;
     }
@@ -293,4 +329,59 @@ pub fn remove(index: usize) -> Result<VaultsState, String> {
     }
     save(&state).map_err(|e| e.to_string())?;
     Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vault(name: &str, path: &std::path::Path) -> Vault {
+        Vault {
+            name: name.to_string(),
+            path: path.to_string_lossy().to_string(),
+        }
+    }
+
+    #[test]
+    fn finds_a_folder_that_is_already_a_vault() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let reg = vec![vault("A", &a), vault("B", &b)];
+
+        assert_eq!(position_of_path(&reg, &b.to_string_lossy()), Some(1));
+        // Same folder, spelled differently.
+        assert_eq!(position_of_path(&reg, &format!("{}/", b.display())), Some(1));
+        assert_eq!(position_of_path(&reg, &format!("{}/../b", a.display())), Some(1));
+        // A folder nobody registered — including a registered folder's
+        // parent and child, which are different vaults.
+        let child = b.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        assert_eq!(position_of_path(&reg, &child.to_string_lossy()), None);
+        assert_eq!(position_of_path(&reg, &t.path().to_string_lossy()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_alias_is_the_same_vault() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("CloudStorage");
+        let alias = t.path().join("Dropbox");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let reg = vec![vault("Notes", &real)];
+        assert_eq!(position_of_path(&reg, &alias.to_string_lossy()), Some(0));
+    }
+
+    #[test]
+    fn a_vault_whose_folder_is_gone_still_matches_by_name() {
+        let gone = "/no/such/malt-test-folder";
+        let reg = vec![Vault {
+            name: "Unplugged".to_string(),
+            path: gone.to_string(),
+        }];
+        assert_eq!(position_of_path(&reg, gone), Some(0));
+        assert_eq!(position_of_path(&reg, "/no/such/other-folder"), None);
+    }
 }

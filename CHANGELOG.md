@@ -4,7 +4,7 @@ All notable changes to malt are documented here. Versioning follows
 [semantic versioning](https://semver.org/) with pre-1.0 conventions: minor
 bumps for meaningful feature batches, patch bumps for fixes.
 
-## 0.7.0 (unreleased)
+## 0.7.0 — 2026-12-21
 
 Open a vault, or one note in it, from a link.
 
@@ -23,6 +23,16 @@ Open a vault, or one note in it, from a link.
   exist strictly inside `~/Dropbox/malt-studio/` (never created, never any
   other folder), vaults matched by path rather than name, and notes only as
   plain `.md` file names that resolve to a file directly inside the vault.
+
+### Fixed
+
+- **Vault lists going blank.** If the same folder had been added as a vault
+  more than once, Settings → Vaults showed nothing and the vault menu and
+  picker (⇧+⌘/Ctrl+V) wouldn't open, so you couldn't switch or add vaults.
+  The lists now show every entry, so you can remove the extras.
+- A folder can only be one vault: adding a folder that is already a vault, or
+  pointing the notes folder at one, now says which vault it is instead of
+  registering it a second time.
 
 ## 0.6.0 — 2026-09-22
 

@@ -2729,12 +2729,15 @@
   function closeVaultPicker() {
     vaultPickerOpen = false;
   }
+  // Each row carries its registry index and is keyed + switched by it, never
+  // by path: an older registry can hold the same folder twice, and a repeated
+  // {#each} key makes Svelte throw (which blanked every vault list).
   let vaultPickerFiltered = $derived.by(() => {
     const q = vaultPickerQuery.trim().toLowerCase();
-    if (!q) return [...vaultsState.vaults].sort((a, b) => a.name.localeCompare(b.name));
     return vaultsState.vaults
-      .filter((v) => v.name.toLowerCase().includes(q) || v.path.toLowerCase().includes(q))
-      .sort((a, b) => a.name.localeCompare(b.name));
+      .map((v, i) => ({ v, i }))
+      .filter(({ v }) => !q || v.name.toLowerCase().includes(q) || v.path.toLowerCase().includes(q))
+      .sort((a, b) => a.v.name.localeCompare(b.v.name));
   });
   function openAddVault() {
     vaultPickerOpen = false;
@@ -2761,6 +2764,15 @@
     addVaultError = null;
     if (!addVaultPath.trim()) {
       addVaultError = "pick a folder first";
+      return;
+    }
+    // A folder is one vault. Catch the plain repeat here, before the
+    // state-clearing below; the backend refuses it too (and also sees
+    // through a symlinked alias of the same folder).
+    const sameFolder = (p: string) => p.trim().replace(/[\\/]+$/, "");
+    const existing = vaultsState.vaults.find((v) => sameFolder(v.path) === sameFolder(addVaultPath));
+    if (existing) {
+      addVaultError = `That folder is already the vault "${existing.name}".`;
       return;
     }
     vaultSwitching = true;
@@ -2799,6 +2811,10 @@
       await Promise.all([refreshAllNotes(), performSearch(query)]);
     } catch (e) {
       addVaultError = String(e);
+      // The lists were cleared above; refill them from whichever vault is
+      // active now, or a refused add leaves the sidebar empty.
+      void refreshAllNotes();
+      void performSearch(query);
     } finally {
       vaultSwitching = false;
     }
@@ -3601,7 +3617,7 @@
     {#if vaultsState.vaults.length > 1}
       <div class="row-menu-sep"></div>
       <div class="row-menu-label">Move to vault</div>
-      {#each vaultsState.vaults as v, i (v.path)}
+      {#each vaultsState.vaults as v, i}
         {#if i !== vaultsState.active_index}
           <button class="row-menu-item" onclick={() => void rowMenuMoveToVault(rowMenu!.path, i)}>→ {v.name}</button>
         {/if}
@@ -3804,7 +3820,7 @@
   <div class="pill-menu-backdrop" role="presentation" onclick={() => (vaultMenuOpen = false)}></div>
   <div class="vault-menu" role="menu">
     <div class="vault-menu-head">Vaults</div>
-    {#each [...vaultsState.vaults].map((v, i) => ({ v, i })).sort((a, b) => a.v.name.localeCompare(b.v.name)) as item (item.v.path)}
+    {#each [...vaultsState.vaults].map((v, i) => ({ v, i })).sort((a, b) => a.v.name.localeCompare(b.v.name)) as item (item.i)}
       <button
         class="vault-menu-item"
         class:active={item.i === vaultsState.active_index}
@@ -3837,23 +3853,20 @@
           if (e.key === "Escape") { e.preventDefault(); closeVaultPicker(); }
           if (e.key === "Enter" && vaultPickerFiltered.length > 0) {
             e.preventDefault();
-            const first = vaultPickerFiltered[0];
-            const idx = vaultsState.vaults.findIndex((v) => v.path === first.path);
-            if (idx >= 0) void switchVault(idx);
+            void switchVault(vaultPickerFiltered[0].i);
           }
         }}
       />
       <ul class="vault-picker-list" aria-label="vaults">
-        {#each vaultPickerFiltered as v (v.path)}
-          {@const realIdx = vaultsState.vaults.findIndex((x) => x.path === v.path)}
+        {#each vaultPickerFiltered as item (item.i)}
           <li>
             <button
               class="vault-picker-item"
-              class:active={realIdx === vaultsState.active_index}
-              onclick={() => void switchVault(realIdx)}
+              class:active={item.i === vaultsState.active_index}
+              onclick={() => void switchVault(item.i)}
             >
-              <span class="vault-picker-name">{v.name}</span>
-              <span class="vault-picker-path">{v.path}</span>
+              <span class="vault-picker-name">{item.v.name}</span>
+              <span class="vault-picker-path">{item.v.path}</span>
             </button>
           </li>
         {/each}

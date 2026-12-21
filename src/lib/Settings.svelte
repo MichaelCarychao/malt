@@ -1074,7 +1074,9 @@
           stay put.
         </p>
         <ul class="vault-list" aria-label="vaults">
-          {#each vaultsState.vaults as v, i (v.path)}
+          <!-- Not keyed by path: an older registry can hold the same folder
+               twice, and a repeated key makes Svelte throw and blank this tab. -->
+          {#each vaultsState.vaults as v, i}
             <li class="vault-row" class:active={i === vaultsState.active_index}>
               <span class="vault-row-status">
                 {#if i === vaultsState.active_index}

@@ -1404,7 +1404,11 @@ fn remove_vault(
         eprintln!("remove_vault: embeddings repoint failed: {e}");
     }
     if let Some(p) = removed_path {
-        embeddings::delete_db_for(&p);
+        // An older registry can hold the same folder twice; while another
+        // entry still points there, the DB is that entry's — keep it.
+        if !updated.vaults.iter().any(|v| v.path == p) {
+            embeddings::delete_db_for(&p);
+        }
     }
     if let Err(e) = state.index.rebuild() {
         eprintln!("remove_vault: index rebuild failed: {e}");
