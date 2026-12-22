@@ -4,6 +4,32 @@ All notable changes to malt are documented here. Versioning follows
 [semantic versioning](https://semver.org/) with pre-1.0 conventions: minor
 bumps for meaningful feature batches, patch bumps for fixes.
 
+## 0.7.1 — 2026-12-21
+
+### New
+
+- **Choose how long completions are.** Settings → AI now starts with a
+  length setting for ⌘/Ctrl+;, from 1 to 10 sentences. "Auto" leaves it to
+  the completion prompt, as before.
+- **Skip thinking on Claude.** A toggle for the Claude models that allow it.
+  For the ones that always think, malt says so.
+
+### Fixed
+
+- **⌘/Ctrl+; showing dots, then nothing, on newer Claude models.** Models
+  such as Sonnet 5.6 think before they write, and that thinking used up the
+  small budget malt allowed for the reply. They now get room for both, and
+  think only briefly for completions and rewrites so you wait less.
+- Completions and long rewrites no longer stop mid-sentence at a small token
+  limit. OpenAI, DeepSeek, Grok and Gemini get the same extra room.
+- If Claude does come back with nothing, malt now says why instead of
+  quietly clearing the dots.
+- The Anthropic "test" button in Settings → AI now tests the model you
+  picked. It always tested Haiku 4.5, so it could pass while your model
+  didn't work.
+- A Claude revision of a long note that gets cut off is now reported,
+  rather than offered as if it were complete.
+
 ## 0.7.0 — 2026-12-21
 
 Open a vault, or one note in it, from a link.

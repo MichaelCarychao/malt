@@ -784,7 +784,8 @@ async fn test_api_key() -> Result<String, String> {
         Err(keyring::Error::NoEntry) => return Err("no API key in keychain (NoEntry)".to_string()),
         Err(e) => return Err(format!("keyring read failed: {e:?}")),
     };
-    ai::test_call(&key).await
+    let model = config::load().model_for(providers::Provider::Anthropic);
+    ai::test_call(&key, &model).await
 }
 
 /// Fetch the API key for an AI call. Providers that don't require one
@@ -943,8 +944,27 @@ fn set_lmstudio_no_think(enabled: bool) -> Result<(), String> {
     config::save(&cfg).map_err(|e| e.to_string())
 }
 
+/// Toggle "skip thinking" for the Claude models that allow it.
+#[tauri::command]
+fn set_claude_no_think(enabled: bool) -> Result<(), String> {
+    let mut cfg = config::load_for_update()?;
+    cfg.claude_no_think = enabled;
+    config::save(&cfg).map_err(|e| e.to_string())
+}
+
+/// Sentences per ghost completion; None leaves it to the prompt.
+#[tauri::command]
+fn set_completion_sentences(sentences: Option<u8>) -> Result<(), String> {
+    let mut cfg = config::load_for_update()?;
+    cfg.completion_sentences = sentences.map(|n| n.clamp(1, 10));
+    config::save(&cfg).map_err(|e| e.to_string())
+}
+
 #[derive(serde::Serialize)]
 struct ProviderInfo {
+    /// For Claude: whether the selected model's thinking can be turned
+    /// off ("optional"), can't ("always"), or is off already ("never").
+    thinking: Option<&'static str>,
     id: &'static str,
     label: &'static str,
     default_model: &'static str,
@@ -966,6 +986,8 @@ fn list_providers() -> Vec<ProviderInfo> {
     providers::ALL
         .iter()
         .map(|&p| ProviderInfo {
+            thinking: (p == providers::Provider::Anthropic)
+                .then(|| ai::thinking_of(&cfg.model_for(p)).id()),
             id: p.id(),
             label: p.label(),
             default_model: p.default_model(),
@@ -1047,7 +1069,7 @@ async fn complete_text_streaming(
     let dir = direction.unwrap_or_default();
     let style = style.unwrap_or_default();
     let result =
-        ai::dispatch_stream_completion(provider, &key, &model, &before, &after, &dir, &style, stream_id, |text| {
+        ai::dispatch_stream_completion(provider, &key, &model, &before, &after, &dir, &style, cfg.completion_sentences, stream_id, |text| {
             let _ = on_chunk.send(text.to_string());
         })
         .await;
@@ -1872,6 +1894,8 @@ pub fn run() {
             set_provider_model,
             set_provider_base_url,
             set_lmstudio_no_think,
+            set_claude_no_think,
+            set_completion_sentences,
             remove_saved_model,
             list_provider_models,
             list_providers,

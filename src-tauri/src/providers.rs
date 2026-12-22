@@ -149,15 +149,16 @@ impl Provider {
     /// text, so a tight cap ends the response while it's still
     /// thinking — the request succeeds with empty content. Local
     /// tokens are free, so give the local provider generous headroom;
-    /// hosted providers keep the exact cap (there the cap is a cost
-    /// control and their reasoning models budget separately).
+    /// hosted reasoning models do the same, so they get at least
+    /// 8192, which is what brew already asks of every one of them. Unused
+    /// room costs nothing.
     pub fn token_limit(self, visible: u32) -> u32 {
         match self {
             // 8192: Qwen-style thinkers can exceed 4096 reasoning tokens
             // on ordinary prompts, and running out surfaces as an empty
             // response. The idle timeout still bounds runaway generation.
             Provider::LmStudio => visible + 8192,
-            _ => visible,
+            _ => visible.max(8192),
         }
     }
 

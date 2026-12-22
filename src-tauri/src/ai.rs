@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 
 const API_URL: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-pub const DEFAULT_MODEL: &str = "claude-haiku-4-5";
 
 /// Abort a stream if no bytes arrive for this long. Without it, a
 /// stalled-but-open connection (wifi drop mid-stream, hung proxy) left the
@@ -65,7 +64,113 @@ struct MessagesRequest<'a> {
     system: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<OutputConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<ThinkingConfig>,
     messages: Vec<Message<'a>>,
+}
+
+#[derive(Serialize)]
+struct OutputConfig {
+    effort: &'static str,
+}
+
+#[derive(Serialize)]
+struct ThinkingConfig {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+/// Runaway guards for the visible text, not length controls: length is
+/// asked for in the prompt (Settings → AI → length). A cap low enough to
+/// shape the reply just cuts it off mid-sentence.
+const COMPLETION_CAP: u32 = 2048;
+const REWRITE_CAP: u32 = 4096;
+
+/// Room for hidden thinking on top of the visible text a call wants.
+const THINKING_HEADROOM: u32 = 8192;
+
+/// Whether this Claude model thinks before writing when the request says
+/// nothing about it. True from generation 5 on, and several of those can't
+/// turn it off. Thinking is spent from `max_tokens`, so a cap sized for the
+/// visible text alone can end the reply before its first word. Ids with no
+/// readable generation count as thinking: spare room costs nothing.
+fn thinks_by_default(model: &str) -> bool {
+    model
+        .split('-')
+        .find_map(|part| part.parse::<u32>().ok())
+        .map_or(true, |generation| generation >= 5)
+}
+
+/// `max_tokens` for a call that wants `visible` tokens of output.
+fn token_budget(model: &str, visible: u32) -> u32 {
+    if thinks_by_default(model) {
+        visible + THINKING_HEADROOM
+    } else {
+        visible
+    }
+}
+
+/// What can be done about a Claude model's thinking.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Thinking {
+    /// Doesn't think unless asked, and malt never asks.
+    Never,
+    /// Thinks by default; this `thinking.type` turns it off.
+    Optional(&'static str),
+    /// Always thinks; the API rejects any attempt to turn it off.
+    Always,
+}
+
+impl Thinking {
+    pub fn id(self) -> &'static str {
+        match self {
+            Thinking::Never => "never",
+            Thinking::Optional(_) => "optional",
+            Thinking::Always => "always",
+        }
+    }
+}
+
+/// Unknown models count as `Always`: leaving thinking alone always works,
+/// while sending an off switch a model doesn't have is a 400.
+pub fn thinking_of(model: &str) -> Thinking {
+    if !thinks_by_default(model) {
+        return Thinking::Never;
+    }
+    let mut parts = model.split('-').skip(1);
+    let family = parts.next().unwrap_or_default();
+    let major = parts.next().and_then(|p| p.parse::<u32>().ok());
+    // A trailing snapshot date is not a minor version.
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .filter(|&m| m < 100)
+        .unwrap_or(0);
+    match (family, major, minor) {
+        ("sonnet" | "opus", Some(5), 0) | ("haiku", Some(5), 5) => Thinking::Optional("disabled"),
+        ("sonnet", Some(5), 5) => Thinking::Optional("between_tools"),
+        _ => Thinking::Always,
+    }
+}
+
+fn thinking_config(model: &str, skip: bool) -> Option<ThinkingConfig> {
+    match thinking_of(model) {
+        Thinking::Optional(kind) if skip => Some(ThinkingConfig { kind }),
+        _ => None,
+    }
+}
+
+/// The user's "skip thinking" choice (Settings → AI), where the model has one.
+fn thinking_pref(model: &str) -> Option<ThinkingConfig> {
+    thinking_config(model, crate::config::load().claude_no_think)
+}
+
+/// Low effort for short calls the user is waiting on. Older models
+/// reject the field, so it is only sent to those that think by default.
+fn quick(model: &str) -> Option<OutputConfig> {
+    thinks_by_default(model).then_some(OutputConfig { effort: "low" })
 }
 
 #[derive(Deserialize)]
@@ -80,6 +185,8 @@ struct StreamEvent {
 struct StreamDelta {
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    stop_reason: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -91,6 +198,8 @@ struct Message<'a> {
 #[derive(Deserialize)]
 struct MessagesResponse {
     content: Vec<ContentBlock>,
+    #[serde(default)]
+    stop_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -165,12 +274,64 @@ async fn send(req: MessagesRequest<'_>, api_key: &str) -> Result<String, String>
 
     let parsed: MessagesResponse =
         serde_json::from_str(&text).map_err(|e| format!("parse error: {e}"))?;
-    Ok(parsed
+    let reply = parsed
         .content
         .into_iter()
         .filter_map(|b| b.text)
         .collect::<Vec<_>>()
-        .join(""))
+        .join("");
+    check_reply(!reply.trim().is_empty(), parsed.stop_reason.as_deref())?;
+    Ok(reply)
+}
+
+/// A reply with no visible text is a failure the user would otherwise
+/// never see (dots, then nothing). A refusal is one even after some text.
+fn check_reply(has_text: bool, stop_reason: Option<&str>) -> Result<(), String> {
+    match stop_reason {
+        Some("refusal") => Err("the model declined this request".to_string()),
+        _ if has_text => Ok(()),
+        Some("max_tokens") => Err(
+            "the model used its whole token budget thinking and wrote nothing \u{2014} try again, \
+             or pick a faster model in Settings \u{2192} AI"
+                .to_string(),
+        ),
+        _ => Err("the model finished without writing anything \u{2014} try again".to_string()),
+    }
+}
+
+/// What one Anthropic stream has produced so far.
+#[derive(Default)]
+struct StreamOutcome {
+    has_text: bool,
+    stop_reason: Option<String>,
+}
+
+impl StreamOutcome {
+    /// Take one SSE `data:` payload; returns visible text to emit, if any.
+    fn take(&mut self, data: &str) -> Result<Option<String>, String> {
+        let Ok(parsed) = serde_json::from_str::<StreamEvent>(data) else {
+            return Ok(None);
+        };
+        // Mid-stream error event (overloaded_error etc.): surface it
+        // instead of letting the stream end "successfully" short.
+        if let Some(err) = parsed.error {
+            return Err(err.message);
+        }
+        let Some(delta) = parsed.delta else {
+            return Ok(None);
+        };
+        if delta.stop_reason.is_some() {
+            self.stop_reason = delta.stop_reason;
+        }
+        if let Some(text) = &delta.text {
+            self.has_text |= !text.trim().is_empty();
+        }
+        Ok(delta.text)
+    }
+
+    fn truncated(&self) -> bool {
+        self.stop_reason.as_deref() == Some("max_tokens")
+    }
 }
 
 use crate::openai_compat::SseAssembler;
@@ -187,16 +348,17 @@ async fn pump_anthropic_sse<F>(
     mut resp: reqwest::Response,
     stream_id: Option<u64>,
     mut on_text: F,
-) -> Result<(), String>
+) -> Result<StreamOutcome, String>
 where
     F: FnMut(&str),
 {
     let mut asm = SseAssembler::new();
+    let mut outcome = StreamOutcome::default();
     loop {
         if is_cancelled(stream_id) {
             // Dropping `resp` closes the connection — generation stops
             // upstream. The user moved on; this is a clean exit.
-            return Ok(());
+            return Ok(outcome);
         }
         let chunk = match tokio::time::timeout(IDLE_TIMEOUT, resp.chunk()).await {
             Ok(Ok(Some(c))) => c,
@@ -217,23 +379,14 @@ where
                 else {
                     continue;
                 };
-                let Ok(parsed) = serde_json::from_str::<StreamEvent>(data) else {
-                    continue;
-                };
-                // Mid-stream error event (overloaded_error etc.): surface it
-                // instead of letting the stream end "successfully" short.
-                if let Some(err) = parsed.error {
-                    return Err(err.message);
-                }
-                if let Some(delta) = parsed.delta {
-                    if let Some(text) = delta.text {
-                        on_text(&text);
-                    }
+                if let Some(text) = outcome.take(data)? {
+                    on_text(&text);
                 }
             }
         }
     }
-    Ok(())
+    check_reply(outcome.has_text, outcome.stop_reason.as_deref())?;
+    Ok(outcome)
 }
 
 /// POST a streaming Anthropic request and pump it. Shared error handling
@@ -243,7 +396,7 @@ async fn stream_anthropic<F>(
     req: MessagesRequest<'_>,
     stream_id: Option<u64>,
     on_text: F,
-) -> Result<(), String>
+) -> Result<StreamOutcome, String>
 where
     F: FnMut(&str),
 {
@@ -302,10 +455,12 @@ pub async fn list_anthropic_models(api_key: &str) -> Result<Vec<String>, String>
     Ok(parsed.data.into_iter().map(|m| m.id).collect())
 }
 
-pub async fn test_call(api_key: &str) -> Result<String, String> {
+pub async fn test_call(api_key: &str, model: &str) -> Result<String, String> {
     let req = MessagesRequest {
-        model: DEFAULT_MODEL,
-        max_tokens: 32,
+        model,
+        max_tokens: token_budget(model, 32),
+        output_config: quick(model),
+        thinking: thinking_pref(model),
         system: None,
         stream: None,
         messages: vec![Message {
@@ -408,6 +563,7 @@ pub async fn dispatch_stream_completion<F>(
     after: &str,
     direction: &str,
     style: &str,
+    sentences: Option<u8>,
     stream_id: Option<u64>,
     on_text: F,
 ) -> Result<(), String>
@@ -419,11 +575,16 @@ where
         format!("<{mode}>{before}{{INSERT HERE}}{after}</{mode}>"),
         direction,
     );
-    let system_prompt = with_style(prompts::get(PromptKey::Completion), style);
+    let mut system_prompt = with_style(prompts::get(PromptKey::Completion), style);
+    if let Some(n) = sentences {
+        system_prompt.push_str(&prompts::completion_length(n));
+    }
     if provider == Provider::Anthropic {
         let req = MessagesRequest {
             model,
-            max_tokens: 400,
+            max_tokens: token_budget(model, COMPLETION_CAP),
+            output_config: quick(model),
+            thinking: thinking_pref(model),
             system: Some(&system_prompt),
             stream: Some(true),
             messages: vec![Message {
@@ -431,7 +592,9 @@ where
                 content: &user_msg,
             }],
         };
-        return stream_anthropic(api_key, req, stream_id, on_text).await;
+        return stream_anthropic(api_key, req, stream_id, on_text)
+            .await
+            .map(|_| ());
     }
     let base_url = compat_base_url(provider)?;
     let user_msg = format!("{user_msg}{}", no_think_suffix(provider));
@@ -441,7 +604,7 @@ where
         model,
         Some(&system_prompt),
         &user_msg,
-        Some(provider.token_limit(400)),
+        Some(provider.token_limit(COMPLETION_CAP)),
         provider.token_param(),
         no_think_enabled(provider),
         stream_id,
@@ -473,7 +636,9 @@ where
     if provider == Provider::Anthropic {
         let req = MessagesRequest {
             model,
-            max_tokens: 800,
+            max_tokens: token_budget(model, REWRITE_CAP),
+            output_config: quick(model),
+            thinking: thinking_pref(model),
             system: Some(&system_prompt),
             stream: Some(true),
             messages: vec![Message {
@@ -481,7 +646,9 @@ where
                 content: &user_msg,
             }],
         };
-        return stream_anthropic(api_key, req, stream_id, on_text).await;
+        return stream_anthropic(api_key, req, stream_id, on_text)
+            .await
+            .map(|_| ());
     }
     let base_url = compat_base_url(provider)?;
     let user_msg = format!("{user_msg}{}", no_think_suffix(provider));
@@ -491,7 +658,7 @@ where
         model,
         Some(&system_prompt),
         &user_msg,
-        Some(provider.token_limit(800)),
+        Some(provider.token_limit(REWRITE_CAP)),
         provider.token_param(),
         no_think_enabled(provider),
         stream_id,
@@ -528,7 +695,9 @@ where
     if provider == Provider::Anthropic {
         let req = MessagesRequest {
             model,
-            max_tokens: limit,
+            max_tokens: token_budget(model, limit),
+            output_config: None,
+            thinking: thinking_pref(model),
             system: Some(&system_prompt),
             stream: Some(true),
             messages: vec![Message {
@@ -536,7 +705,14 @@ where
                 content: &user_msg,
             }],
         };
-        return stream_anthropic(api_key, req, stream_id, on_text).await;
+        let outcome = stream_anthropic(api_key, req, stream_id, on_text).await?;
+        // Accepting a cut-off revision would delete the note's tail.
+        if outcome.truncated() {
+            return Err("the revision hit the token limit and is cut off \u{2014} \
+                        try it on a shorter note"
+                .to_string());
+        }
+        return Ok(());
     }
     let base_url = compat_base_url(provider)?;
     let user_msg = format!("{user_msg}{}", no_think_suffix(provider));
@@ -573,7 +749,9 @@ where
             // Generous: the brew prompt asks for ~400 words, but a
             // customized prompt (Settings → Prompts) can run long, and
             // a hard cut mid-list is worse than an unused ceiling.
-            max_tokens: 8192,
+            max_tokens: token_budget(model, 8192),
+            output_config: None,
+            thinking: thinking_pref(model),
             system: Some(&system_prompt),
             stream: Some(true),
             messages: vec![Message {
@@ -581,7 +759,9 @@ where
                 content: body,
             }],
         };
-        return stream_anthropic(api_key, req, stream_id, on_text).await;
+        return stream_anthropic(api_key, req, stream_id, on_text)
+            .await
+            .map(|_| ());
     }
     let base_url = compat_base_url(provider)?;
     let body = format!("{body}{}", no_think_suffix(provider));
@@ -618,7 +798,9 @@ where
     if provider == Provider::Anthropic {
         let req = MessagesRequest {
             model,
-            max_tokens: 2048,
+            max_tokens: token_budget(model, 2048),
+            output_config: None,
+            thinking: thinking_pref(model),
             system: None,
             stream: Some(true),
             messages: vec![Message {
@@ -626,7 +808,9 @@ where
                 content: prompt,
             }],
         };
-        return stream_anthropic(api_key, req, stream_id, on_text).await;
+        return stream_anthropic(api_key, req, stream_id, on_text)
+            .await
+            .map(|_| ());
     }
     let base_url = compat_base_url(provider)?;
     let prompt = format!("{prompt}{}", no_think_suffix(provider));
@@ -691,7 +875,9 @@ pub async fn dispatch_propose_tags(
     let reply = if provider == Provider::Anthropic {
         let req = MessagesRequest {
             model,
-            max_tokens: 256,
+            max_tokens: token_budget(model, 256),
+            output_config: quick(model),
+            thinking: thinking_pref(model),
             system: Some(&system_prompt),
             stream: None,
             messages: vec![Message {
@@ -730,7 +916,9 @@ pub async fn dispatch_propose_entities(
     let reply = if provider == Provider::Anthropic {
         let req = MessagesRequest {
             model,
-            max_tokens: 512,
+            max_tokens: token_budget(model, 512),
+            output_config: quick(model),
+            thinking: thinking_pref(model),
             system: Some(&system_prompt),
             stream: None,
             messages: vec![Message {
@@ -767,7 +955,7 @@ pub async fn dispatch_test(
     model: &str,
 ) -> Result<String, String> {
     if provider == Provider::Anthropic {
-        return test_call(api_key).await;
+        return test_call(api_key, model).await;
     }
     let base_url = compat_base_url(provider)?;
     let user_msg = format!(
@@ -797,4 +985,85 @@ pub async fn dispatch_test(
             Ok(reply)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_models_get_headroom_and_low_effort() {
+        for m in ["claude-sonnet-5-6", "claude-opus-5-5", "claude-fable-5", "claude-haiku-5-5", "claude-next"] {
+            assert_eq!(token_budget(m, 400), 400 + THINKING_HEADROOM, "{m}");
+            assert!(quick(m).is_some(), "{m}");
+        }
+        for m in ["claude-haiku-4-5", "claude-opus-4-8", "claude-sonnet-4-20250514", "claude-3-5-sonnet-latest"] {
+            assert_eq!(token_budget(m, 400), 400, "{m}");
+            assert!(quick(m).is_none(), "{m}");
+        }
+    }
+
+    #[test]
+    fn effort_is_sent_only_when_set() {
+        let body = |model| {
+            serde_json::to_value(MessagesRequest {
+                model,
+                max_tokens: 1,
+                system: None,
+                stream: None,
+                output_config: quick(model),
+                thinking: thinking_config(model, true),
+                messages: vec![],
+            })
+            .unwrap()
+        };
+        assert_eq!(body("claude-sonnet-5-6")["output_config"]["effort"], "low");
+        assert!(body("claude-haiku-4-5").get("output_config").is_none());
+        assert_eq!(body("claude-sonnet-5")["thinking"]["type"], "disabled");
+        assert!(body("claude-sonnet-5-6").get("thinking").is_none());
+        assert!(thinking_config("claude-sonnet-5", false).is_none());
+    }
+
+    #[test]
+    fn thinking_is_only_switched_off_where_the_api_allows_it() {
+        for m in ["claude-sonnet-5", "claude-sonnet-5-20260601", "claude-opus-5", "claude-haiku-5-5"] {
+            assert_eq!(thinking_of(m), Thinking::Optional("disabled"), "{m}");
+        }
+        assert_eq!(thinking_of("claude-sonnet-5-5"), Thinking::Optional("between_tools"));
+        for m in ["claude-sonnet-5-6", "claude-opus-5-5", "claude-opus-5-6", "claude-fable-5", "claude-fable-5-2", "claude-next"] {
+            assert_eq!(thinking_of(m), Thinking::Always, "{m}");
+        }
+        for m in ["claude-haiku-4-5", "claude-opus-4-8"] {
+            assert_eq!(thinking_of(m), Thinking::Never, "{m}");
+        }
+    }
+
+    fn run(events: &[&str]) -> (String, Result<(), String>) {
+        let (mut o, mut out) = (StreamOutcome::default(), String::new());
+        for e in events {
+            match o.take(e) {
+                Ok(t) => out.push_str(&t.unwrap_or_default()),
+                Err(e) => return (out, Err(e)),
+            }
+        }
+        (out, check_reply(o.has_text, o.stop_reason.as_deref()))
+    }
+
+    const THINK: &str = r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}"#;
+    const TEXT: &str = r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"malt"}}"#;
+    const END: &str = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#;
+    const MAXED: &str = r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#;
+    const REFUSED: &str = r#"{"type":"message_delta","delta":{"stop_reason":"refusal"}}"#;
+
+    #[test]
+    fn a_stream_without_visible_text_is_an_error() {
+        assert_eq!(run(&[THINK, TEXT, END]), ("malt".to_string(), Ok(())));
+        // Some text, then the cap: still usable for a completion.
+        assert!(run(&[TEXT, MAXED]).1.is_ok());
+        assert!(run(&[THINK, MAXED]).1.unwrap_err().contains("token budget"));
+        assert!(run(&[THINK, END]).1.is_err());
+        assert!(run(&[REFUSED]).1.unwrap_err().contains("declined"));
+        let err = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+        assert_eq!(run(&[TEXT, err]).1, Err("Overloaded".to_string()));
+    }
 }

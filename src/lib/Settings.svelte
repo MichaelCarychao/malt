@@ -302,6 +302,8 @@
     requires_key: boolean;
     base_url: string | null;
     saved_models: string[];
+    /** Claude only: can the selected model's thinking be turned off? */
+    thinking: "optional" | "always" | "never" | null;
   };
   let providersList = $state<ProviderInfo[]>([]);
   let activeProviderId = $state<ProviderId>("anthropic");
@@ -313,6 +315,9 @@
   let providerTestErrors = $state<Record<string, boolean>>({});
   let providerTesting = $state<Record<string, boolean>>({});
   let lmstudioNoThink = $state(false);
+  let claudeNoThink = $state(false);
+  // "" = auto: the completion prompt decides.
+  let completionSentences = $state("");
 
   async function loadProviders() {
     try {
@@ -330,9 +335,16 @@
       for (const p of list) if (p.base_url !== null) urls[p.id] = p.base_url;
       providerBaseUrlInputs = urls;
       // Discover active provider + LM Studio prefs from config.
-      const cfg = await invoke<{ active_provider: ProviderId; lmstudio_no_think: boolean }>("get_config");
+      const cfg = await invoke<{
+        active_provider: ProviderId;
+        lmstudio_no_think: boolean;
+        claude_no_think: boolean;
+        completion_sentences: number | null;
+      }>("get_config");
       activeProviderId = cfg.active_provider;
       lmstudioNoThink = cfg.lmstudio_no_think;
+      claudeNoThink = cfg.claude_no_think;
+      completionSentences = cfg.completion_sentences ? String(cfg.completion_sentences) : "";
     } catch (e) {
       console.error("loadProviders failed", e);
     } finally {
@@ -416,6 +428,26 @@
     } catch (e) {
       lmstudioNoThink = !next; // roll back on failure
       console.error("set_lmstudio_no_think failed", e);
+    }
+  }
+  async function toggleClaudeNoThink() {
+    const next = !claudeNoThink;
+    claudeNoThink = next;
+    try {
+      await invoke("set_claude_no_think", { enabled: next });
+    } catch (e) {
+      claudeNoThink = !next; // roll back on failure
+      console.error("set_claude_no_think failed", e);
+    }
+  }
+  async function saveCompletionSentences(value: string) {
+    const prev = completionSentences;
+    completionSentences = value;
+    try {
+      await invoke("set_completion_sentences", { sentences: value ? Number(value) : null });
+    } catch (e) {
+      completionSentences = prev; // roll back on failure
+      console.error("set_completion_sentences failed", e);
     }
   }
   function pickSuggestedModel(id: ProviderId, model: string) {
@@ -1130,6 +1162,35 @@
 
       {#if activeTab === "ai"}
       <section>
+        <h3>completions</h3>
+        <table>
+          <tbody>
+            <tr>
+              <td class="keys">length</td>
+              <td class="action">
+                <label class="toggle-label">
+                  <select
+                    class="ai-input length-select"
+                    value={completionSentences}
+                    onchange={(e) => void saveCompletionSentences(e.currentTarget.value)}
+                    disabled={!providersLoaded}
+                  >
+                    <option value="">auto</option>
+                    {#each Array.from({ length: 10 }, (_, i) => i + 1) as n (n)}
+                      <option value={String(n)}>{n} {n === 1 ? "sentence" : "sentences"}</option>
+                    {/each}
+                  </select>
+                  {completionSentences
+                    ? `per ${mod}+; suggestion. A steering note can still ask for more or less.`
+                    : "the completion prompt decides (see the Prompts tab)."}
+                </label>
+              </td>
+              <td class="status"></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+      <section>
         <div class="ai-head-row">
           <h3>ai providers</h3>
           <button
@@ -1193,6 +1254,24 @@
                     />
                     skip thinking — ask reasoning models to answer directly
                     (faster; Qwen-style models honor it, others ignore it)
+                  </label>
+                </div>
+              {/if}
+              {#if p.thinking}
+                <div class="provider-row">
+                  <label class="toggle-label">
+                    <input
+                      type="checkbox"
+                      checked={p.thinking === "never" || (p.thinking === "optional" && claudeNoThink)}
+                      disabled={p.thinking !== "optional"}
+                      onchange={() => void toggleClaudeNoThink()}
+                    />
+                    skip thinking —
+                    {p.thinking === "optional"
+                      ? "answer directly (faster)"
+                      : p.thinking === "always"
+                        ? `${p.model} always thinks first; malt keeps it brief for ${mod}+;`
+                        : `${p.model} already answers directly`}
                   </label>
                 </div>
               {/if}
@@ -2233,6 +2312,10 @@
   }
   .prompt-textarea:focus {
     border-color: #555;
+  }
+  .length-select {
+    flex: none;
+    width: auto;
   }
   .vault-list {
     list-style: none;

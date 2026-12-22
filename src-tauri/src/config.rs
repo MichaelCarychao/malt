@@ -58,6 +58,13 @@ pub struct Config {
     /// reasoning effort is set in LM Studio itself) ignore it.
     #[serde(default)]
     pub lmstudio_no_think: bool,
+    /// Skip thinking on Claude models that allow it (see `ai::thinking_of`).
+    #[serde(default)]
+    pub claude_no_think: bool,
+    /// How many sentences a ghost completion should be. None leaves the
+    /// length to the completion prompt.
+    #[serde(default)]
+    pub completion_sentences: Option<u8>,
     /// When true (default), a freshly-created daily note (Cmd/Ctrl+D)
     /// is seeded with a #journal tag. Turn off if you'd rather start
     /// the daily note blank.
@@ -112,6 +119,8 @@ impl Default for Config {
             provider_base_urls: HashMap::new(),
             saved_models: HashMap::new(),
             lmstudio_no_think: false,
+            claude_no_think: false,
+            completion_sentences: None,
             daily_note_tag: true,
             tag_styles: Vec::new(),
             pinned_paths: Vec::new(),

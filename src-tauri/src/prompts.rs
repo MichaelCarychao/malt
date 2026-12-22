@@ -95,6 +95,21 @@ const DEFAULT_BREW: &str = "You are a brainstorming partner inside a personal no
 
 const DEFAULT_IMPLEMENT: &str = "You are a revision assistant inside a personal note-taking app. The user sends a note wrapped in <note>...</note> and one or more revision instructions wrapped in <instruction>...</instruction> (multiple instructions arrive as a numbered list — apply ALL of them in a single pass).\n\nOUTPUT RULES:\n\n1. Output ONLY the complete revised note text. The app replaces the note with your output verbatim — anything else you emit becomes part of the note.\n\n2. Make the minimal edits the instructions require. Reproduce every unrelated line byte-for-byte: markdown formatting, [[wikilinks]], #hashtags, blank lines, list markers, headings, indentation — all preserved exactly.\n\n3. No preamble, no commentary, no markdown fences around the output, no <note> tags, no explanation of what you changed.\n\n4. NEVER respond conversationally. NEVER ask questions. If an instruction is ambiguous, pick the most natural reading and apply it.\n\n5. If an instruction cannot be applied to this note at all, skip it; if none can be applied, output the note completely unchanged.";
 
+/// Appended to the completion prompt when the user has set a length in
+/// Settings → AI. Last word on length, so it also governs customized prompts.
+pub fn completion_length(sentences: u8) -> String {
+    let amount = if sentences == 1 {
+        "exactly 1 sentence".to_string()
+    } else {
+        format!("exactly {sentences} sentences")
+    };
+    format!(
+        "\n\n<length>\nWrite {amount}. This replaces any other length guidance above. \
+         If the insertion begins mid-sentence, finishing that sentence counts as the first one. \
+         Only a <direction> that asks for a different length overrides this.\n</length>"
+    )
+}
+
 // ── Storage ───────────────────────────────────────────────────────────
 
 fn path() -> PathBuf {
