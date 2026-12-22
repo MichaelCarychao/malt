@@ -1,6 +1,6 @@
 {
   "name": "malt",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Open-source, keyboard-first writing app where you and a language model take turns, one paragraph at a time. A spiritual successor to nvALT.",
   "type": "module",
   "scripts": {
