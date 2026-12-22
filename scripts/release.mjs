@@ -106,12 +106,16 @@ console.log(
 const deadline = Date.now() + BUILD_TIMEOUT_MINUTES * 60 * 1000;
 let published = false;
 while (Date.now() < deadline) {
-  // Abort early if the Release workflow for this tag failed outright.
+  // Every platform's job uploads to the same draft, and latest.json appears
+  // when the FIRST one finishes. Only a completed run means all installers
+  // are attached. Aborts early if the workflow failed outright.
+  let buildDone = false;
   try {
     const runs = JSON.parse(
       run(`gh run list --workflow release.yml --limit 5 --json headBranch,status,conclusion`),
     );
     const ours = runs.find((r) => r.headBranch === tag);
+    buildDone = ours?.status === "completed" && ours.conclusion === "success";
     if (ours && ours.status === "completed" && ours.conclusion !== "success") {
       fail(`the Release workflow for ${tag} concluded: ${ours.conclusion} — fix CI, then rerun with --publish-only`);
     }
@@ -133,9 +137,11 @@ while (Date.now() < deadline) {
       published = true;
       break;
     }
-    // latest.json is uploaded by the workflow's final step, so its
-    // presence means every installer + signature is already attached.
-    if (names.includes("latest.json")) {
+    // latest.json is the auto-updater's manifest: never publish without it.
+    if (buildDone && !names.includes("latest.json")) {
+      fail(`the Release workflow for ${tag} succeeded but attached no latest.json — not publishing`);
+    }
+    if (buildDone) {
       run(`gh release edit ${tag} --draft=false --latest`);
       // Re-read for the URL: the draft's url is a placeholder until published.
       const url = JSON.parse(run(`gh release view ${tag} --json url`)).url;
@@ -144,7 +150,7 @@ while (Date.now() < deadline) {
       published = true;
       break;
     }
-    console.log(`release: draft exists, ${names.length} assets so far…`);
+    console.log(`release: draft exists, ${names.length} assets so far, CI still building…`);
   } else {
     console.log("release: draft not created yet…");
   }
